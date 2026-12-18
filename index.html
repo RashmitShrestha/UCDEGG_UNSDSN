@@ -85,9 +85,42 @@
       <div class="card map-card">
         <div id="map"></div>
         <div id="map-legend" class="map-legend"></div>
+        <div id="plan-banner" class="plan-banner" hidden>Click a truck route to add a stop · drag a stop to move it · <kbd>Esc</kbd> to finish</div>
       </div>
       <div class="card detail" id="detail">
         <p class="empty">Click a plant on the map, chart or table to see its details, local grid mix and every field from the CSVs.</p>
+      </div>
+    </div>
+
+    <div class="card planner" id="planner">
+      <div class="card-head">
+        <h3>Truck route planner</h3>
+        <div class="row">
+          <button id="plan-toggle" class="btn primary" aria-pressed="false">Plan a route</button>
+          <button id="plan-fill" class="btn" title="Add stops on the nearest truck routes to close every gap longer than the range">Fill gaps</button>
+          <button id="plan-export" class="btn">Export stops</button>
+          <button id="plan-clear" class="btn">Clear</button>
+        </div>
+      </div>
+      <div class="planner-grid">
+        <div class="planner-controls">
+          <div class="range active" id="plan-range-box">
+            <div class="top"><span>Range per charge</span><span class="val" id="plan-range-val"></span></div>
+            <input id="plan-range" type="range" min="150" max="500" step="10" value="250" aria-label="Truck range per charge (miles)">
+            <div class="ends"><span>150 mi</span><span>500 mi</span></div>
+          </div>
+          <label class="field-label" for="plan-detour">Road miles vs. straight line</label>
+          <select id="plan-detour">
+            <option value="1">1.0 × (straight line)</option>
+            <option value="1.2" selected>1.2 × (typical highway detour)</option>
+            <option value="1.35">1.35 × (mountains / sparse roads)</option>
+          </select>
+          <label class="check"><input type="checkbox" id="plan-rings" checked> Show reach rings</label>
+          <label class="check"><input type="checkbox" id="plan-ports" checked> Show major ports</label>
+          <p class="hint">Each stop is a charging or swap hub on a truck route. Rings show how far a truck can drive from it on one charge. Stops closer than the range join one network; route segments inside a ring count as covered. Distances are straight-line × the road factor, not routed.</p>
+        </div>
+        <div id="plan-summary" class="planner-summary"></div>
+        <div class="planner-stops"><table id="plan-stops" class="stops"></table></div>
       </div>
     </div>
 

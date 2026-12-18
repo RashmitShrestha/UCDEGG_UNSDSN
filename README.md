@@ -14,7 +14,8 @@ The same files work on **GitHub Pages**: Settings → Pages → Deploy from a br
 ## Update the data
 
 ```bash
-python -m venv .venv && .venv/bin/pip install -r requirements.txt   # once (Windows: .venv\Scripts\pip)
+python -m venv .venv && .venv/bin/pip install -r requirements.txt   
+
 .venv/bin/python update.py                                          # run everything below, in order
 ```
 
@@ -42,5 +43,10 @@ Python is only the data layer: every script writes CSVs, and the dashboard picks
 - **Map**: plants colored by type or by any score input, and truck corridors by volume.
 - **Charts**: plants by type, capacity by fuel, top states, solar vs. wind, score distribution, and the grid mix of the counties shown.
 - **Table and detail panel**: click any plant for its resource, grid access, county/state capacity mix and every raw CSV field. *Download filtered CSV* exports the current view.
+
+
+### Sub-Features
+
+1. 
 
 Data sources and caveats are in `analysis.md`.

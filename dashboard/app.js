@@ -300,17 +300,28 @@ let map, baseLayer, plantLayer;
 const truckLayers = {};
 const markers = new Map();
 
+// Every truck-route segment, kept for the route planner (snapping, coverage).
+const segs = [];
+
 function initMap(trucks) {
-  map = L.map("map", { preferCanvas: true, minZoom: 3, zoomSnap: 0.5 }).fitBounds([[24.5, -124.8], [49.4, -66.9]]);
+  // One canvas for routes, plants and planner overlays: with separate canvases
+  // the top one swallows clicks meant for the routes underneath.
+  const renderer = L.canvas({ padding: 0.5, tolerance: 6 });
+  map = L.map("map", { renderer, preferCanvas: true, minZoom: 3, zoomSnap: 0.5 }).fitBounds([[24.5, -124.8], [49.4, -66.9]]);
   setBasemap();
-  const renderer = L.canvas({ padding: 0.5 });
   const groups = Object.fromEntries(TRUCK_BINS.map(b => [b.id, []]));
   for (const t of trucks) {
     if (!t.wkt) continue;
     const bin = TRUCK_BINS.find(b => t.trucks_day >= b.min && t.trucks_day < b.max);
     if (!bin) continue;
-    groups[bin.id].push(L.polyline(parseWKT(t.wkt), { renderer, color: css("--truck"), weight: bin.w, opacity: bin.o, interactive: true })
-      .bindTooltip(`${esc(t.route) || "Route"} · ${t.trucks_day.toLocaleString()} trucks/day`, { sticky: true }));
+    const parts = parseWKT(t.wkt);
+    const seg = { i: segs.length, route: t.route ? String(t.route) : "", trucks: t.trucks_day, bin, parts, st: 0 };
+    seg.layer = L.polyline(parts, { color: css("--truck"), weight: bin.w, opacity: bin.o, interactive: true })
+      .bindTooltip(() => `${esc(seg.route) || "Route"} · ${seg.trucks.toLocaleString()} trucks/day${plan.on ? "<br><b>Click to add a stop</b>" : ""}`, { sticky: true })
+      .on("click", e => onRouteClick(seg, e));
+    segMeasure(seg);
+    segs.push(seg);
+    groups[bin.id].push(seg.layer);
   }
   for (const b of TRUCK_BINS) { truckLayers[b.id] = L.layerGroup(groups[b.id]); if (b.on) truckLayers[b.id].addTo(map); }
   plantLayer = L.layerGroup().addTo(map);
@@ -645,6 +656,7 @@ function renderDetail() {
     <div class="sub">${esc(p.county ?? "")}${p.county ? " County, " : ""}${esc(p.state)} · ${esc(p.owner ?? "")}</div>
     <span class="tag ${c.darkText ? "dark-text" : ""}" style="background:${css(c.color)}">${c.label}</span>
     ${isNum(p.score) ? `<span class="tag" style="background:${css("--ink-2")};color:${css("--surface")}">Score ${p.score}</span>` : ""}
+    ${isNum(p.lat) ? `<button class="btn add-stop" data-act="add-stop">${plan.stops.some(s => s.plantUid === p.uid) ? "✓ Route stop (click to remove)" : "+ Add as route-planner stop"}</button>` : ""}
     <h4>Scores (0–100)</h4><table class="kv scores">${scoreBlock(p)}</table>
     <p class="note">Suitability ${p.score ?? "—"} = Feasibility + Climate factors. ${p.nHave ?? 0} of ${p.nWeighted ?? 0} weighted factors had data.</p>
     <h4>Plant</h4>${kv([
@@ -843,6 +855,334 @@ function renderKPIs() {
   $("#kpis").innerHTML = k.map(([v, l]) => `<div class="kpi"><div class="v">${v}</div><div class="l">${l}</div></div>`).join("");
 }
 
+// --------------------------------------------------------- route planner ----
+// Stops are charging / swap hubs placed on truck routes. With a range per
+// charge R and a road factor f (road miles ≈ straight-line miles × f):
+//   - two stops are linked when straight-line distance × f ≤ R
+//   - a route segment is covered when its midpoint is within R of a stop
+//   - the minimum spanning tree of the stops shows the shortest links; any
+//     MST edge longer than R is a gap that splits the plan into networks
+const R_MI = 3958.8;
+const PLAN_KEY = "routePlan.v1";
+const SNAP_MAX_MI = 30;            // a map click farther than this from any route is ignored
+const PORTS = [
+  { name: "Seattle / Tacoma", coast: "Pacific", lat: 47.6, lng: -122.35 },
+  { name: "Portland", coast: "Pacific", lat: 45.6, lng: -122.7 },
+  { name: "Oakland", coast: "Pacific", lat: 37.8, lng: -122.3 },
+  { name: "LA / Long Beach", coast: "Pacific", lat: 33.75, lng: -118.22 },
+  { name: "San Diego", coast: "Pacific", lat: 32.7, lng: -117.17 },
+  { name: "Houston", coast: "Gulf", lat: 29.73, lng: -95.27 },
+  { name: "New Orleans", coast: "Gulf", lat: 29.95, lng: -90.07 },
+  { name: "Mobile", coast: "Gulf", lat: 30.69, lng: -88.04 },
+  { name: "Miami", coast: "Atlantic", lat: 25.77, lng: -80.18 },
+  { name: "Jacksonville", coast: "Atlantic", lat: 30.33, lng: -81.66 },
+  { name: "Savannah", coast: "Atlantic", lat: 32.08, lng: -81.09 },
+  { name: "Charleston", coast: "Atlantic", lat: 32.78, lng: -79.93 },
+  { name: "Norfolk", coast: "Atlantic", lat: 36.85, lng: -76.3 },
+  { name: "Baltimore", coast: "Atlantic", lat: 39.27, lng: -76.58 },
+  { name: "New York / NJ", coast: "Atlantic", lat: 40.67, lng: -74.15 },
+  { name: "Boston", coast: "Atlantic", lat: 42.36, lng: -71.05 },
+];
+
+const plan = { on: false, stops: [], range: 250, detour: 1.2, rings: true, ports: true, msg: "", stats: null };
+let planLayer, stopLayer, portLayer, lastRouteClick = 0;
+
+const toRad = d => d * Math.PI / 180;
+function hav(a, b) {
+  const dLat = toRad(b.lat - a.lat), dLng = toRad(b.lng - a.lng);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R_MI * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+const roadMi = (a, b) => hav(a, b) * plan.detour;
+const fmtMi = v => `${Math.round(v).toLocaleString()} mi`;
+
+// Length (mi) and a midpoint for each route segment.
+function segMeasure(seg) {
+  let len = 0;
+  const pts = seg.parts.flat().map(([lat, lng]) => ({ lat, lng }));
+  for (const part of seg.parts) for (let i = 1; i < part.length; i++)
+    len += hav({ lat: part[i - 1][0], lng: part[i - 1][1] }, { lat: part[i][0], lng: part[i][1] });
+  seg.len = len;
+  seg.mid = pts[Math.floor(pts.length / 2)] ?? { lat: 0, lng: 0 };
+}
+
+// Closest point on any of `list`'s segments to `ll` (local equirectangular projection).
+function nearestOnRoutes(ll, list) {
+  const k = Math.cos(toRad(ll.lat)), px = ll.lng * k, py = ll.lat;
+  let best = null, bd = Infinity;
+  for (const s of list) for (const part of s.parts) for (let i = 0; i < part.length; i++) {
+    const a = part[i], b = part[i + 1] ?? a;
+    const ax = a[1] * k, ay = a[0], dx = b[1] * k - ax, dy = b[0] - ay, l2 = dx * dx + dy * dy;
+    const t = l2 ? clamp01(((px - ax) * dx + (py - ay) * dy) / l2) : 0;
+    const x = ax + t * dx, y = ay + t * dy, d = (x - px) ** 2 + (y - py) ** 2;
+    if (d < bd) { bd = d; best = { lat: y, lng: x / k, seg: s }; }
+  }
+  if (best) best.mi = hav(ll, best);
+  return best;
+}
+const visibleSegs = () => {
+  const v = segs.filter(s => map.hasLayer(truckLayers[s.bin.id]));
+  return v.length ? v : segs;
+};
+
+function addStop(stop) {
+  plan.stops.push(stop);
+  plan.msg = "";
+  planChanged();
+}
+function routeStop(hit) {
+  return { kind: "route", lat: +hit.lat.toFixed(5), lng: +hit.lng.toFixed(5), seg: hit.seg.i,
+           label: hit.seg.route || "Unnamed route", trucks: hit.seg.trucks };
+}
+function onRouteClick(seg, e) {
+  if (!plan.on) return;
+  lastRouteClick = Date.now();
+  addStop(routeStop(nearestOnRoutes(e.latlng, [seg])));
+}
+function onMapClick(e) {
+  if (!plan.on || Date.now() - lastRouteClick < 300) return;
+  const hit = nearestOnRoutes(e.latlng, visibleSegs());
+  if (!hit || hit.mi > SNAP_MAX_MI) {
+    plan.msg = `No visible truck route within ${SNAP_MAX_MI} mi of that spot. Click closer to a route.`; plan.msgErr = true;
+    renderPlanPanel(); return;
+  }
+  addStop(routeStop(hit));
+}
+function togglePlantStop(p) {
+  const i = plan.stops.findIndex(s => s.plantUid === p.uid);
+  if (i >= 0) plan.stops.splice(i, 1);
+  else plan.stops.push({ kind: "plant", lat: p.lat, lng: p.lon, label: p.plant, plantUid: p.uid });
+  planChanged(); renderDetail();
+}
+function removeStop(i) { plan.stops.splice(i, 1); planChanged(); renderDetail(); }
+
+// Add stops on the nearest routes, evenly spaced along each gap.
+function fillGaps(edges) {
+  const added = [];
+  for (const g of edges) {
+    const a = plan.stops[g.a], b = plan.stops[g.b];
+    const n = Math.ceil(g.d / (plan.range * 0.9)) - 1;     // 10% margin: snapping moves points
+    for (let k = 1; k <= n; k++) {
+      const t = k / (n + 1), hit = nearestOnRoutes({ lat: a.lat + t * (b.lat - a.lat), lng: a.lng + t * (b.lng - a.lng) }, visibleSegs());
+      if (hit) added.push(routeStop(hit));
+    }
+  }
+  plan.stops.push(...added);
+  plan.msgErr = false;
+  plan.msg = added.length ? `Added ${added.length} stop${added.length > 1 ? "s" : ""}. Run "Fill gaps" again if a gap remains (routes don't always run straight).` : "";
+  planChanged(true);
+}
+
+function computePlan() {
+  const S = plan.stops, n = S.length, R = plan.range;
+  // Prim's MST on road-estimated distance
+  const inT = Array(n).fill(false), best = Array(n).fill(Infinity), par = Array(n).fill(-1), mst = [];
+  if (n) best[0] = 0;
+  for (let it = 0; it < n; it++) {
+    let u = -1;
+    for (let i = 0; i < n; i++) if (!inT[i] && (u < 0 || best[i] < best[u])) u = i;
+    inT[u] = true;
+    if (par[u] >= 0) mst.push({ a: par[u], b: u, d: best[u] });
+    for (let v = 0; v < n; v++) if (!inT[v]) { const d = roadMi(S[u], S[v]); if (d < best[v]) { best[v] = d; par[v] = u; } }
+  }
+  // networks = components of MST edges within range, largest first
+  const root = S.map((_, i) => i), find = i => root[i] === i ? i : (root[i] = find(root[i]));
+  for (const e of mst) if (e.d <= R) root[find(e.a)] = find(e.b);
+  const groups = new Map();
+  S.forEach((_, i) => (groups.get(find(i)) ?? groups.set(find(i), []).get(find(i))).push(i));
+  const nets = [...groups.values()].sort((a, b) => b.length - a.length);
+  const net = Array(n);
+  nets.forEach((g, k) => g.forEach(i => net[i] = k));
+  const nearest = S.map((s, i) => S.reduce((m, t, j) => j === i ? m : Math.min(m, roadMi(s, t)), Infinity));
+
+  // coverage of truck routes (midpoint within range of a stop)
+  const reachStraight = R / plan.detour, latSpan = reachStraight / 69;
+  let mi = 0, miCov = 0, tm = 0, tmCov = 0;
+  for (const s of segs) {
+    s.covered = S.some(t => Math.abs(t.lat - s.mid.lat) <= latSpan && hav(t, s.mid) <= reachStraight);
+    mi += s.len; tm += s.len * s.trucks;
+    if (s.covered) { miCov += s.len; tmCov += s.len * s.trucks; }
+  }
+  // ports each network can reach
+  const ports = PORTS.map(p => {
+    const nets_ = new Set(S.map((s, i) => roadMi(s, p) <= R ? net[i] : null).filter(v => v != null));
+    return { ...p, nets: nets_ };
+  });
+  const coastsOf = k => new Set(ports.filter(p => p.nets.has(k)).map(p => p.coast));
+  const crossNet = nets.findIndex((_, k) => { const c = coastsOf(k); return c.has("Pacific") && (c.has("Atlantic") || c.has("Gulf")); });
+  // span of the largest network
+  let span = null;
+  if (nets.length) {
+    const g = nets[0].map(i => S[i]), lat = g.reduce((s, p) => s + p.lat, 0) / g.length;
+    const lngs = g.map(p => p.lng), lats = g.map(p => p.lat);
+    span = { ew: hav({ lat, lng: Math.min(...lngs) }, { lat, lng: Math.max(...lngs) }) + 2 * reachStraight,
+             ns: hav({ lat: Math.min(...lats), lng: 0 }, { lat: Math.max(...lats), lng: 0 }) + 2 * reachStraight };
+  }
+  return { mst, gaps: mst.filter(e => e.d > R).sort((a, b) => b.d - a.d), nets, net, nearest,
+           cover: { mi, miCov, tm, tmCov }, ports, crossNet, span, coasts: nets.length ? coastsOf(0) : new Set() };
+}
+
+function styleSegments(force) {
+  const picked = new Set(plan.stops.filter(s => s.kind === "route").map(s => s.seg));
+  const accent = css("--accent"), ink = css("--ink"), truck = css("--truck");
+  const any = plan.stops.length > 0;
+  for (const s of segs) {
+    const st = picked.has(s.i) ? 2 : any && s.covered ? 1 : 0;
+    if (!force && st === s.st) continue;
+    s.st = st;
+    s.layer.setStyle(st === 2 ? { color: ink, weight: s.bin.w + 2.5, opacity: 1 }
+      : st === 1 ? { color: accent, weight: s.bin.w, opacity: Math.min(1, s.bin.o + 0.25) }
+      : { color: truck, weight: s.bin.w, opacity: s.bin.o });
+  }
+}
+
+function renderPlan(force = false) {
+  if (!planLayer) return;
+  plan.stats = computePlan();
+  const { mst, net, ports } = plan.stats, S = plan.stops, R = plan.range;
+  styleSegments(force);
+  planLayer.clearLayers(); stopLayer.clearLayers(); portLayer.clearLayers();
+  const accent = css("--accent"), red = css("--s8");
+
+  if (plan.rings) for (const s of S) L.circle([s.lat, s.lng], { radius: R / plan.detour * 1609.34, interactive: false,
+    color: net[S.indexOf(s)] === 0 ? accent : red, weight: 1, opacity: 0.45, fillColor: accent, fillOpacity: 0.05 }).addTo(planLayer);
+  for (const e of mst) {
+    const a = S[e.a], b = S[e.b], ok = e.d <= R;
+    L.polyline([[a.lat, a.lng], [b.lat, b.lng]], { color: ok ? accent : red, weight: ok ? 2.5 : 2, opacity: 0.9, dashArray: ok ? null : "6 6" })
+      .bindTooltip(ok ? `Stop ${e.a + 1} ↔ ${e.b + 1}: ~${fmtMi(e.d)} by road`
+        : `<b>Gap</b>: stop ${e.a + 1} ↔ ${e.b + 1} is ~${fmtMi(e.d)} by road, ${fmtMi(e.d - R)} past the ${fmtMi(R)} range.<br>Click to fill it.`, { sticky: true })
+      .on("click", () => { if (!ok) fillGaps([e]); })
+      .addTo(planLayer);
+  }
+  S.forEach((s, i) => {
+    const icon = L.divIcon({ className: "stop-pin", iconSize: [22, 22],
+      html: `<span class="pin ${net[i] === 0 || S.length === 1 ? "" : "off"} ${s.kind === "plant" ? "plant" : ""}">${i + 1}</span>` });
+    L.marker([s.lat, s.lng], { icon, draggable: true, keyboard: false, title: `Stop ${i + 1}: ${s.label}` })
+      .bindTooltip(`<b>Stop ${i + 1}</b> · ${esc(s.label)}${s.trucks ? `<br>${s.trucks.toLocaleString()} trucks/day` : ""}<br>Drag to move · right-click to remove`)
+      .on("dragend", ev => {
+        const ll = ev.target.getLatLng();
+        if (s.kind === "route") {
+          const hit = nearestOnRoutes(ll, visibleSegs());
+          if (hit) Object.assign(s, routeStop(hit));
+        } else Object.assign(s, { lat: +ll.lat.toFixed(5), lng: +ll.lng.toFixed(5) });
+        planChanged();
+      })
+      .on("contextmenu", () => removeStop(i))
+      .addTo(stopLayer);
+  });
+  if (plan.ports && (plan.on || S.length)) for (const p of ports) {
+    const on = p.nets.size > 0;
+    L.marker([p.lat, p.lng], { icon: L.divIcon({ className: `port-pin ${on ? "on" : ""}`, iconSize: [12, 12], html: "<i></i>" }), keyboard: false, interactive: true })
+      .bindTooltip(`Port of ${p.name} (${p.coast})${on ? " · within range of a stop" : " · not reached"}`).addTo(portLayer);
+  }
+  renderPlanPanel();
+}
+
+function renderPlanPanel() {
+  const st = plan.stats, S = plan.stops, R = plan.range;
+  $("#plan-range-val").textContent = `${R} mi`;
+  $("#plan-toggle").textContent = plan.on ? "Done planning" : "Plan a route";
+  $("#plan-toggle").setAttribute("aria-pressed", plan.on);
+  $("#plan-banner").hidden = !plan.on;
+  map.getContainer().classList.toggle("planning", plan.on);
+  $("#plan-fill").disabled = !st?.gaps.length;
+  $("#plan-export").disabled = $("#plan-clear").disabled = !S.length;
+  const msg = plan.msg ? `<p class="plan-msg ${plan.msgErr ? "err" : ""}">${esc(plan.msg)}</p>` : "";
+
+  if (!S.length) {
+    $("#plan-summary").innerHTML = `<p class="empty">Press <b>Plan a route</b>, then click truck routes on the map to place charging stops.
+      You can also add a plant as a stop from its detail panel. Set the range to your trucks' miles per charge, and the planner shows
+      which stops link into one network, which routes they cover, and where the gaps are.</p>${msg}`;
+    $("#plan-stops").innerHTML = "";
+    return;
+  }
+  const pct = (a, b) => b ? `${Math.round(100 * a / b)}%` : "—";
+  const big = st.nets[0].length, cross = st.crossNet >= 0;
+  const kpi = (v, l, cls = "") => `<div class="kpi ${cls}"><div class="v">${v}</div><div class="l">${l}</div></div>`;
+  const coastsTxt = ["Pacific", "Gulf", "Atlantic"].filter(c => st.coasts.has(c)).join(", ") || "none";
+  $("#plan-summary").innerHTML = `
+    <div class="plan-stats">
+      ${kpi(st.nets.length === 1 ? "1 network" : `${st.nets.length} networks`, st.nets.length === 1 ? `all ${S.length} stops linked within ${R} mi` : `largest has ${big} of ${S.length} stops`, st.nets.length === 1 ? "good" : "bad")}
+      ${kpi(cross ? "Yes" : "No", "coast-to-coast: one network reaches a Pacific port and an Atlantic or Gulf port", cross ? "good" : "bad")}
+      ${kpi(pct(st.cover.tmCov, st.cover.tm), `of truck-miles in range (${pct(st.cover.miCov, st.cover.mi)} of route miles)`)}
+      ${kpi(st.span ? `${fmtMi(st.span.ew)} × ${fmtMi(st.span.ns)}` : "—", "east–west × north–south reach of the largest network")}
+    </div>
+    <h4>Ports reached by the largest network (coasts: ${coastsTxt})</h4>
+    <div class="chips">${st.ports.map(p => `<span class="chip ${p.nets.has(0) ? "on" : ""}" title="${p.coast}">${p.name}</span>`).join("")}</div>
+    <h4>${st.gaps.length ? `Gaps longer than ${R} mi (${st.gaps.length})` : "Gaps"}</h4>
+    ${st.gaps.length ? `<ul class="gaps">${st.gaps.slice(0, 8).map((g, k) => `<li><span>Stop ${g.a + 1} ↔ ${g.b + 1}: ~${fmtMi(g.d)}, needs ${Math.ceil(g.d / (R * 0.9)) - 1} more stop(s)</span>
+      <button class="btn" data-gap="${k}">Fill</button></li>`).join("")}</ul>${st.gaps.length > 8 ? `<p class="note">…and ${st.gaps.length - 8} more.</p>` : ""}`
+      : `<p class="empty">${S.length > 1 ? `Every stop is within ${R} mi of the network.` : "Add a second stop to test a link."}</p>`}
+    ${msg}`;
+  $("#plan-stops").innerHTML = `<thead><tr><th>#</th><th>Stop</th><th class="num">Trucks/day</th><th class="num">Nearest stop</th><th></th></tr></thead><tbody>` +
+    S.map((s, i) => `<tr data-i="${i}"><td><span class="pin ${st.net[i] === 0 || S.length === 1 ? "" : "off"} ${s.kind === "plant" ? "plant" : ""}">${i + 1}</span></td>
+      <td>${esc(s.label)}${s.kind === "plant" ? ' <span class="na">(plant)</span>' : ""}</td>
+      <td class="num">${s.trucks ? s.trucks.toLocaleString() : '<span class="na">—</span>'}</td>
+      <td class="num" style="${st.nearest[i] > R ? `color:${css("--s8")}` : ""}">${isFinite(st.nearest[i]) ? fmtMi(st.nearest[i]) : '<span class="na">—</span>'}</td>
+      <td><button class="rm" data-rm="${i}" title="Remove stop" aria-label="Remove stop ${i + 1}">×</button></td></tr>`).join("") + "</tbody>";
+}
+
+function savePlan() {
+  try { localStorage.setItem(PLAN_KEY, JSON.stringify({ stops: plan.stops, range: plan.range, detour: plan.detour, rings: plan.rings, ports: plan.ports })); } catch (_) {}
+}
+function planChanged(keepMsg = false) { if (!keepMsg) plan.msg = ""; savePlan(); renderPlan(); }
+
+function exportStops() {
+  const st = plan.stats;
+  const rows = plan.stops.map((s, i) => ({ stop: i + 1, label: s.label, kind: s.kind, lat: s.lat, lon: s.lng, trucks_day: s.trucks ?? "",
+    network: st.net[i] + 1, nearest_stop_road_mi_est: isFinite(st.nearest[i]) ? Math.round(st.nearest[i]) : "",
+    range_mi: plan.range, road_factor: plan.detour }));
+  const blob = new Blob([Papa.unparse(rows)], { type: "text/csv" });
+  const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: "route_plan_stops.csv" });
+  a.click(); URL.revokeObjectURL(a.href);
+}
+
+function initPlanner() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(PLAN_KEY) || "null");
+    if (saved) {
+      Object.assign(plan, { range: saved.range ?? 250, detour: saved.detour ?? 1.2, rings: saved.rings ?? true, ports: saved.ports ?? true });
+      plan.stops = (saved.stops || []).filter(s => isNum(s.lat) && isNum(s.lng) && (s.kind !== "route" || segs[s.seg]));
+    }
+  } catch (_) {}
+  planLayer = L.layerGroup().addTo(map);
+  portLayer = L.layerGroup().addTo(map);
+  stopLayer = L.layerGroup().addTo(map);
+  $("#plan-range").value = plan.range; $("#plan-detour").value = String(plan.detour);
+  $("#plan-rings").checked = plan.rings; $("#plan-ports").checked = plan.ports;
+
+  map.on("click", onMapClick);
+  const setOn = on => { plan.on = on; plan.msg = ""; renderPlan(); };
+  $("#plan-toggle").addEventListener("click", () => setOn(!plan.on));
+  document.addEventListener("keydown", e => { if (e.key === "Escape" && plan.on) setOn(false); });
+  let t;
+  $("#plan-range").addEventListener("input", e => {
+    plan.range = +e.target.value; $("#plan-range-val").textContent = `${plan.range} mi`;
+    clearTimeout(t); t = setTimeout(planChanged, 60);
+  });
+  $("#plan-detour").addEventListener("change", e => { plan.detour = +e.target.value; planChanged(); });
+  $("#plan-rings").addEventListener("change", e => { plan.rings = e.target.checked; planChanged(); });
+  $("#plan-ports").addEventListener("change", e => { plan.ports = e.target.checked; planChanged(); });
+  $("#plan-fill").addEventListener("click", () => fillGaps(plan.stats.gaps));
+  $("#plan-export").addEventListener("click", exportStops);
+  $("#plan-clear").addEventListener("click", () => {
+    if (plan.stops.length > 2 && !confirm(`Remove all ${plan.stops.length} stops?`)) return;
+    plan.stops = []; plan.msg = ""; planChanged(); renderDetail();
+  });
+  $("#plan-summary").addEventListener("click", e => {
+    const k = e.target.dataset.gap; if (k != null) fillGaps([plan.stats.gaps[+k]]);
+  });
+  $("#plan-stops").addEventListener("click", e => {
+    if (e.target.dataset.rm != null) { removeStop(+e.target.dataset.rm); return; }
+    const i = e.target.closest("tr")?.dataset.i;
+    if (i != null) { const s = plan.stops[+i]; map.flyTo([s.lat, s.lng], Math.max(map.getZoom(), 7), { duration: 0.6 }); }
+  });
+  $("#detail").addEventListener("click", e => {
+    if (e.target.dataset.act === "add-stop" && state.selected) togglePlantStop(state.selected);
+  });
+  renderPlan(true);
+}
+
 // ----------------------------------------------------------------- theme ----
 function isDark() {
   const t = document.documentElement.dataset.theme;
@@ -856,9 +1196,9 @@ function toggleTheme() {
 }
 function rethemed() {
   setBasemap();
-  for (const id in truckLayers) truckLayers[id].eachLayer(l => l.setStyle({ color: css("--truck") }));
   buildCategoryDots();
   renderMap(); renderCharts(); renderDetail();
+  renderPlan(true);
 }
 function buildCategoryDots() {
   document.querySelectorAll("[data-cat]").forEach(i => i.parentElement.querySelector(".dot").style.background = css(CAT[i.dataset.cat].color));
@@ -886,6 +1226,7 @@ function update() {
     buildSidebar();
     wireEvents();
     initMap(trucks);
+    initPlanner();
     update();
     status.textContent = `${plants.length} plants and ${trucks.length.toLocaleString()} truck-route segments loaded from CSV.`;
     matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (!document.documentElement.dataset.theme) rethemed(); });
